@@ -82,8 +82,14 @@ can measure. Compiler flags (`-mcpu`, link-time optimisation) gave less than 5% 
 The limits of each patch:
 
 - `0005` uses the VM's suspend flag only when the script calls `Sleep` directly from its own code while the
-  VM is resumed. The first `Sleep` of a script, a `Sleep` in a nested native call, and a `Sleep` that is
-  reached as a metamethod still use the exception, as in the default engine.
+  VM is resumed. The first `Sleep` of a script, a `Sleep` in a nested native call, a `Sleep` that is
+  reached as a metamethod and a `Sleep` in a script thread (a second VM) still use the exception, as in the
+  default engine. The standard engine does not give threads to scripts, so no test reaches that last case.
+- One difference inside the VM remains. When `Sleep` returns, the patched engine clears one stack slot of the
+  finished native call. The exception leaves the data of the method binding in that slot until the next call
+  writes over it. The slot is outside every script frame.
+- The tests compare behaviour only. They do not show that the engine under test takes the fast path, or which
+  engine it is. Read the `applied` lines that `engine/build.sh` prints, and measure the step speed.
 - `0006` changes the output of the `fps` console command on a dedicated server: at unlimited speed it shows
   the last values that were measured at a limited speed.
 - `0007` is only for a server that does not draw viewports. The dedicated server in this repository cannot
@@ -98,6 +104,11 @@ The checks. Each was done with `0004` and `0005`, and again with all four patche
 - `railhead recheck tasks`: 1558 of 1558 oracle logs matched their certificates.
 - The unit and integration tests passed. `tests/integration/test_engine_optional_patches.py` runs scripts that
   call `Sleep` from each kind of call site, and compares each tick with the default engine.
+
+Two external reviews of `0005` led to changes. The first found that a `Sleep` reached as a metamethod took the
+fast path and stopped the engine; the patch now takes the fast path only from the call instruction that can
+suspend. The second found that a `Sleep` in a script thread would pass that check; the patch now also requires
+that the running native belongs to the VM that is resumed.
 
 The default binary is what sealed tasks pin by sha256, so build a variant into a separate tree and select it per
 process; do not replace the default engine unless you re-seal:

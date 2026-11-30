@@ -1,5 +1,19 @@
+diff --git a/src/3rdparty/squirrel/squirrel/sqstate.h b/src/3rdparty/squirrel/squirrel/sqstate.h
+index d98b903..51df2cd 100644
+--- a/src/3rdparty/squirrel/squirrel/sqstate.h
++++ b/src/3rdparty/squirrel/squirrel/sqstate.h
+@@ -80,6 +80,9 @@ public:
+ 	SQCollectable *_gc_chain;
+ #endif
+ 	SQObjectPtr _root_vm;
++	/* Railhead: the VM whose native closure runs innermost, or nullptr. A thread is a second VM with its own
++	 * call depth; with this, Squirrel::SuspendFromNative can tell which VM the running native belongs to. */
++	SQVM *_native_call_vm = nullptr;
+ 	SQObjectPtr _table_default_delegate;
+ 	static const std::initializer_list<SQRegFunction> _table_default_delegate_funcz;
+ 	SQObjectPtr _array_default_delegate;
 diff --git a/src/3rdparty/squirrel/squirrel/sqvm.cpp b/src/3rdparty/squirrel/squirrel/sqvm.cpp
-index 8c1d3ca..85babe3 100644
+index 8c1d3ca..fd89050 100644
 --- a/src/3rdparty/squirrel/squirrel/sqvm.cpp
 +++ b/src/3rdparty/squirrel/squirrel/sqvm.cpp
 @@ -797,8 +797,13 @@ common_call:
@@ -17,18 +31,29 @@ index 8c1d3ca..85babe3 100644
  							_suspended = SQTrue;
  							_suspended_target = ct_target;
  							_suspended_root = ci->_root;
-@@ -1190,6 +1195,11 @@ bool SQVM::CallNative(SQNativeClosure *nclosure,SQInteger nargs,SQInteger stackb
+@@ -1185,12 +1190,22 @@ bool SQVM::CallNative(SQNativeClosure *nclosure,SQInteger nargs,SQInteger stackb
+ 	/* Store the call stack size, so we can restore that */
+ 	SQInteger cstksize = _callsstacksize;
+ 	SQInteger ret;
++	/* Railhead: see SQSharedState::_native_call_vm. */
++	SQVM *outer_native_call_vm = _ss(this)->_native_call_vm;
++	_ss(this)->_native_call_vm = this;
+ 	try {
+ 		SQBool can_suspend = this->_can_suspend;
  		this->_can_suspend = false;
  		ret = (nclosure->_function)(this);
  		this->_can_suspend = can_suspend;
++		_ss(this)->_native_call_vm = outer_native_call_vm;
 +		/* Railhead: suspend through the VM's own flag; the caller saves the same state as it does for an exception. */
 +		if (this->_native_suspend_requested) {
 +			this->_native_suspend_requested = false;
 +			ret = SQ_SUSPEND_FLAG;
 +		}
  	} catch (...) {
++		_ss(this)->_native_call_vm = outer_native_call_vm;
  		_nnativecalls--;
  		suspend = false;
+ 
 diff --git a/src/3rdparty/squirrel/squirrel/sqvm.h b/src/3rdparty/squirrel/squirrel/sqvm.h
 index 3455467..4416273 100644
 --- a/src/3rdparty/squirrel/squirrel/sqvm.h
@@ -67,7 +92,7 @@ index 7c22aab..17e9bf4 100644
  }
  
 diff --git a/src/script/squirrel.cpp b/src/script/squirrel.cpp
-index f59b490..360ad0c 100644
+index f59b490..59a9b98 100644
 --- a/src/script/squirrel.cpp
 +++ b/src/script/squirrel.cpp
 @@ -354,7 +354,27 @@ bool Squirrel::Resume(int suspend)
@@ -99,15 +124,17 @@ index f59b490..360ad0c 100644
  	this->overdrawn_ops = -this->vm->_ops_till_suspend;
  	this->allocator->CheckLimit();
  	return this->vm->_suspended != 0;
-@@ -786,6 +806,16 @@ void Squirrel::CrashOccurred()
+@@ -786,6 +806,18 @@ void Squirrel::CrashOccurred()
  	this->crashed = true;
  }
  
 +bool Squirrel::SuspendFromNative()
 +{
 +	/* Only the native that the call instruction of the resumed Execute runs directly: the VM is being
-+	 * resumed, the call site can save a suspend, and no other native or Execute is in between. */
++	 * resumed, the call site can save a suspend, and no other native or Execute is in between. The
++	 * running native must also belong to this VM: a thread is another VM, and its natives throw. */
 +	if (!this->in_resume || !this->vm->_native_call_can_suspend || this->vm->_nnativecalls != 2) return false;
++	if (this->vm->_sharedstate->_native_call_vm != this->vm) return false;
 +	this->vm->_native_suspend_requested = true;
 +	this->native_suspended = true;
 +	return true;

@@ -172,6 +172,18 @@ def test_sleep_as_a_native_metamethod_then_a_return(tmp_path, monkeypatch):
     assert out == EXPECTED["metamethod_return"]
 
 
+def test_sleep_as_a_native_metamethod_inside_an_increment(tmp_path, monkeypatch):
+    """``t[1]++`` reads the slot and writes it back in one instruction: if the read were wrongly taken as a
+    suspend, the error would come from inside that same instruction."""
+    out = run_probe(tmp_path, monkeypatch, """
+		GSController.Sleep(1);
+		this.Mark("a");
+		local t = delegate { _get = GSController.Sleep } : {};
+		t[1]++;
+		this.Mark("b");""")
+    assert out == EXPECTED["metamethod_increment"]
+
+
 def test_an_ai_that_sleeps_in_its_main_loop(tmp_path, monkeypatch):
     out = run_probe(tmp_path, monkeypatch, """
 		for (local i = 0; i < 5; i++) {
@@ -210,5 +222,7 @@ EXPECTED: dict[str, dict] = {
     # its own error, or of returning from Start. The engine stays up.
     "metamethod_error": {"marks": [("a", 2), ("b", 3)], "died": True, "errors": ["after sleep"], "alive": True},
     "metamethod_return": {"marks": [("a", 2), ("b", 3)], "died": True, "errors": [], "alive": True},
+    # The read throws out of the middle of the instruction; the script runs on from the next one.
+    "metamethod_increment": {"marks": [("a", 2), ("b", 3), ("END", 3)], **ALIVE},
     "ai_loop": {"marks": [("l0", 1), ("l1", 3), ("l2", 6), ("l3", 10), ("l4", 15), ("END", 21)], **ALIVE},
 }
