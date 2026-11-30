@@ -1,8 +1,23 @@
 diff --git a/src/3rdparty/squirrel/squirrel/sqvm.cpp b/src/3rdparty/squirrel/squirrel/sqvm.cpp
-index 8c1d3ca..922727a 100644
+index 8c1d3ca..85babe3 100644
 --- a/src/3rdparty/squirrel/squirrel/sqvm.cpp
 +++ b/src/3rdparty/squirrel/squirrel/sqvm.cpp
-@@ -1190,6 +1190,11 @@ bool SQVM::CallNative(SQNativeClosure *nclosure,SQInteger nargs,SQInteger stackb
+@@ -797,8 +797,13 @@ common_call:
+ 						bool suspend;
+ 						_suspended_target = ct_target;
+ 						try {
+-							_GUARD(CallNative(_nativeclosure(clo), arg3, ct_stackbase, clo,suspend));
++							/* Railhead: see _native_call_can_suspend. Calls nested in the native clear it again. */
++							_native_call_can_suspend = true;
++							bool native_ok = CallNative(_nativeclosure(clo), arg3, ct_stackbase, clo,suspend);
++							_native_call_can_suspend = false;
++							_GUARD(native_ok);
+ 						} catch (...) {
++							_native_call_can_suspend = false;
+ 							_suspended = SQTrue;
+ 							_suspended_target = ct_target;
+ 							_suspended_root = ci->_root;
+@@ -1190,6 +1195,11 @@ bool SQVM::CallNative(SQNativeClosure *nclosure,SQInteger nargs,SQInteger stackb
  		this->_can_suspend = false;
  		ret = (nclosure->_function)(this);
  		this->_can_suspend = can_suspend;
@@ -15,15 +30,18 @@ index 8c1d3ca..922727a 100644
  		_nnativecalls--;
  		suspend = false;
 diff --git a/src/3rdparty/squirrel/squirrel/sqvm.h b/src/3rdparty/squirrel/squirrel/sqvm.h
-index 3455467..da8a824 100644
+index 3455467..4416273 100644
 --- a/src/3rdparty/squirrel/squirrel/sqvm.h
 +++ b/src/3rdparty/squirrel/squirrel/sqvm.h
-@@ -167,6 +167,8 @@ public:
+@@ -167,6 +167,11 @@ public:
  	VarArgs _suspend_varargs;
  
  	SQBool _can_suspend;
 +	/* Railhead: set by a native that wants the VM suspended when it returns (see Squirrel::SuspendFromNative). */
 +	bool _native_suspend_requested = false;
++	/* Railhead: true only while the call instruction in Execute runs a native closure. That call site saves
++	 * the VM state when the native suspends; a native reached any other way (a metamethod, sq_call) cannot. */
++	bool _native_call_can_suspend = false;
  	SQInteger _ops_till_suspend;
  	SQInteger _ops_till_suspend_error_threshold;
  	std::string_view _ops_till_suspend_error_label;
@@ -49,10 +67,10 @@ index 7c22aab..17e9bf4 100644
  }
  
 diff --git a/src/script/squirrel.cpp b/src/script/squirrel.cpp
-index f59b490..92322e7 100644
+index f59b490..360ad0c 100644
 --- a/src/script/squirrel.cpp
 +++ b/src/script/squirrel.cpp
-@@ -354,7 +354,24 @@ bool Squirrel::Resume(int suspend)
+@@ -354,7 +354,27 @@ bool Squirrel::Resume(int suspend)
  		suspend = -this->overdrawn_ops;
  	}
  
@@ -65,26 +83,31 @@ index f59b490..92322e7 100644
 +			~ResumeScope() { this->flag = false; }
 +		} scope(this->in_resume);
 +		this->native_suspended = false;
++		this->vm->_native_suspend_requested = false;
 +		ok = sq_resumecatch(this->vm, suspend);
 +	}
 +	if (this->native_suspended) {
-+		/* Railhead: a Script_Suspend thrown from a native skipped the bookkeeping below and left the VM
-+		 * unable to suspend until its next resume. Leave the same state behind. */
 +		this->native_suspended = false;
-+		this->vm->_can_suspend = false;
-+		return true;
++		if (ok && this->vm->_suspended) {
++			/* Railhead: a Script_Suspend thrown from a native skipped the bookkeeping below and left the VM
++			 * unable to suspend until its next resume. Leave the same state behind. */
++			this->vm->_can_suspend = false;
++			return true;
++		}
 +	}
 +	this->crashed = !ok;
  	this->overdrawn_ops = -this->vm->_ops_till_suspend;
  	this->allocator->CheckLimit();
  	return this->vm->_suspended != 0;
-@@ -786,6 +803,14 @@ void Squirrel::CrashOccurred()
+@@ -786,6 +806,16 @@ void Squirrel::CrashOccurred()
  	this->crashed = true;
  }
  
 +bool Squirrel::SuspendFromNative()
 +{
-+	if (!this->in_resume || this->vm->_nnativecalls != 2) return false;
++	/* Only the native that the call instruction of the resumed Execute runs directly: the VM is being
++	 * resumed, the call site can save a suspend, and no other native or Execute is in between. */
++	if (!this->in_resume || !this->vm->_native_call_can_suspend || this->vm->_nnativecalls != 2) return false;
 +	this->vm->_native_suspend_requested = true;
 +	this->native_suspended = true;
 +	return true;
