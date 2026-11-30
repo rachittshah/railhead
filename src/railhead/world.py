@@ -62,12 +62,14 @@ class World:
         existing = {c["id"] for c in self.call("companies")}
         self.admin.rcon(f"start_ai {AGENT_AI}")
         deadline = time.monotonic() + timeout
+        delay = 0.001
         while time.monotonic() < deadline:
             new = [c["id"] for c in self.call("companies") if c["id"] not in existing]
             if new:
                 self.call("bind_company", company=new[0])
                 return new[0]
-            time.sleep(0.02)
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(delay * 2, 0.02)
         raise TimeoutError("company was not founded (start_ai RailheadIdle)")
 
     # ------------------------------------------------------------------ api

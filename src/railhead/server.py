@@ -11,6 +11,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,6 +86,8 @@ class OpenTTDServer:
         self.admin_port = 0
         self.game_port = 0
         self.proc: subprocess.Popen | None = None
+        self._exited = threading.Event()
+        self._ready_admin: AdminClient | None = None
         self.log_path = self.workdir / "server.log"
 
     # ------------------------------------------------------------------ files
@@ -162,27 +165,58 @@ class OpenTTDServer:
                 self.command(), cwd=self.workdir, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+        # Popen.wait(timeout) polls on POSIX. One blocking waiter lets readiness and
+        # shutdown wake as soon as the child is reaped, without quantizing close latency.
+        proc = self.proc
+        exited = self._exited = threading.Event()
+
+        def reap() -> None:
+            proc.wait()
+            exited.set()  # capture this attempt's event, never a later launch's
+
+        threading.Thread(target=reap, name="openttd-wait", daemon=True).start()
 
     def _confirm_admin(self) -> None:
-        """A second join, after a short settle: proves the port is still our engine and it is still running."""
-        time.sleep(0.3)
-        if self.proc is not None and self.proc.poll() is not None:
+        """Keep the survival window, then authenticate again to detect port takeover.
+
+        A successful join alone cannot rule out an engine that exits just afterwards.
+        There is no protocol message promising survival through this interval.
+        """
+        if self._exited.wait(0.3):
             raise ConnectionError(f"openttd exited right after start; log:\n{self.tail_log()}")
-        with AdminClient.connect("127.0.0.1", self.admin_port, self.admin_password, timeout=5.0):
-            pass
+        self._check_running()
+        client = AdminClient.connect("127.0.0.1", self.admin_port, self.admin_password, timeout=5.0)
+        try:
+            self._check_running()
+        except BaseException:
+            client.close()
+            raise
+        self._ready_admin = client
+
+    def _check_running(self) -> None:
+        if not self.running:
+            code = self.proc.returncode if self.proc else None
+            raise ConnectionError(f"openttd exited with {code}; see {self.log_path}:\n{self.tail_log()}")
 
     def _wait_ready(self) -> None:
         deadline = time.monotonic() + self.ready_timeout
         last_err: Exception | None = None
-        while time.monotonic() < deadline:
-            if self.proc and self.proc.poll() is not None:
-                raise RuntimeError(f"openttd exited with {self.proc.returncode}; see {self.log_path}:\n{self.tail_log()}")
+        delay = 0.005
+        while (remaining := deadline - time.monotonic()) > 0:
+            self._check_running()
             try:
-                with AdminClient.connect("127.0.0.1", self.admin_port, self.admin_password, timeout=5.0):
-                    return
+                with AdminClient.connect("127.0.0.1", self.admin_port, self.admin_password,
+                                         timeout=min(5.0, remaining)):
+                    pass
             except (OSError, TimeoutError, ConnectionError) as e:
                 last_err = e
-                time.sleep(0.1)
+                self._check_running()
+                if self._exited.wait(min(delay, max(0.0, deadline - time.monotonic()))):
+                    raise ConnectionError(f"openttd exited during start; log:\n{self.tail_log()}") from e
+                delay = min(delay * 2, 0.02)
+            else:
+                self._check_running()
+                return
         raise TimeoutError(f"openttd not ready after {self.ready_timeout}s ({last_err}); log:\n{self.tail_log()}")
 
     def tail_log(self, n: int = 40) -> str:
@@ -192,25 +226,47 @@ class OpenTTDServer:
             return ""
 
     def stop(self, timeout: float = 5.0) -> None:
-        if not self.proc or self.proc.poll() is not None:
+        client, self._ready_admin = self._ready_admin, None
+        try:
+            if client is not None:
+                client.close()
+        finally:
+            self._stop_process(timeout)
+
+    def _stop_process(self, timeout: float) -> None:
+        if not self.proc:
             return
         try:
+            if self.proc.poll() is not None:
+                return
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.write(b"quit\n")
+                    self.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            if not self._exited.wait(timeout):
+                self.proc.kill()
+                if not self._exited.wait(5):
+                    raise subprocess.TimeoutExpired(self.proc.args, 5)
+        finally:
             if self.proc.stdin:
-                self.proc.stdin.write(b"quit\n")
-                self.proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass
-        try:
-            self.proc.wait(timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait(5)
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
 
     @property
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
     def admin(self, **kw) -> AdminClient:
+        """Transfer the confirmed connection once, or open a new one for custom options."""
+        client, self._ready_admin = self._ready_admin, None
+        if client is not None:
+            if not kw and client.alive:
+                return client
+            client.close()
         return AdminClient.connect("127.0.0.1", self.admin_port, self.admin_password, **kw)
 
     def __enter__(self) -> Self:
