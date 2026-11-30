@@ -58,19 +58,64 @@ The script uses these environment variables:
 ### Optional: a faster engine
 
 `engine/optional/` holds patches that are not part of the default build.
-`0004-stdin-poll.patch` makes the dedicated server's per-tick check of standard input non-blocking.
-With `CXX_FLAGS="-mcpu=apple-m4 -flto=thin"` it stepped a 148-vehicle state about 11% faster on an M4 Max
-(4.62 against 5.21 ms per game day, seven alternating runs each).
-The flags alone gave 3.7% (4.94 against 5.13).
-The game itself is unchanged: the variant gave the same `checksum` as the default engine after 728 game days
-on five saves of 0 to 264 vehicles.
+Each one removes work that does not change the game.
+
+| Patch | What the default engine does | What the patch does |
+| --- | --- | --- |
+| `0004-stdin-poll.patch` | The dedicated server waits up to 1 microsecond for standard input in each tick. | The check does not wait. |
+| `0005-script-sleep-without-exception.patch` | A script that calls `Sleep` is suspended with a C++ exception. The bridge GameScript sleeps one tick at a time, so the engine unwinds one exception in each game tick. That takes more time than the rest of the tick. | `Sleep` suspends the script with the suspend flag of the Squirrel VM. |
+| `0006-skip-frame-rate-clocks.patch` | Each vehicle tick reads the clock twice for the frame rate window. | A dedicated server at unlimited speed does not measure frame rates. |
+| `0007-no-viewport-updates-without-screen.patch` | Aircraft shadows, rotors and effect vehicles compute sprite bounds and viewport positions on each move. | A dedicated server does not compute them. The engine already does the same for the vehicles themselves. |
+
+Measured on an M4 Max on battery power, with the default compiler flags, one server, 365 game days and five
+alternating runs for each pair. The same binary against itself differs by about 2%.
+On mains power each number is about a third lower and the ratios are the same.
+
+| State | Default engine | `0004` and `0005` | `0004` to `0007` |
+| --- | --- | --- | --- |
+| Start of `arena-train-0201` (512 x 512 tiles, no vehicles) | 4.3 ms per game day | 1.75 | 1.76 |
+| The same map with 148 aircraft | 7.4 ms per game day | 4.79 | 4.08 |
+
+`0006` and `0007` help a game that has many vehicles. On a game with no vehicles they change nothing that we
+can measure. Compiler flags (`-mcpu`, link-time optimisation) gave less than 5% each on top of the patches.
+
+The limits of each patch:
+
+- `0005` uses the VM's suspend flag only when the script calls `Sleep` directly from its own code while the
+  VM is resumed. The first `Sleep` of a script, a `Sleep` in a nested native call, a `Sleep` that is
+  reached as a metamethod and a `Sleep` in a script thread (a second VM) still use the exception, as in the
+  default engine. The standard engine does not give threads to scripts, so no test reaches that last case.
+- One difference inside the VM remains. When `Sleep` returns, the patched engine clears one stack slot of the
+  finished native call. The exception leaves the data of the method binding in that slot until the next call
+  writes over it. The slot is outside every script frame.
+- The tests compare behaviour only. They do not show that the engine under test takes the fast path, or which
+  engine it is. Read the `applied` lines that `engine/build.sh` prints, and measure the step speed.
+- `0006` changes the output of the `fps` console command on a dedicated server: at unlimited speed it shows
+  the last values that were measured at a limited speed.
+- `0007` is only for a server that does not draw viewports. The dedicated server in this repository cannot
+  draw them (it has the null blitter), and `screenshot minimap` does not use vehicle positions. Do not use
+  `0007` in a build that renders the game.
+
+The checks. Each was done with `0004` and `0005`, and again with all four patches:
+
+- After 728 game days on five saves of 0 to 264 vehicles, the patched engine wrote the same uncompressed
+  savegame as the default engine, byte for byte, and gave the same `checksum`. A different reseed gave a
+  different savegame.
+- `railhead recheck tasks`: 1558 of 1558 oracle logs matched their certificates.
+- The unit and integration tests passed. `tests/integration/test_engine_optional_patches.py` runs scripts that
+  call `Sleep` from each kind of call site, and compares each tick with the default engine.
+
+Two external reviews of `0005` led to changes. The first found that a `Sleep` reached as a metamethod took the
+fast path and stopped the engine; the patch now takes the fast path only from the call instruction that can
+suspend. The second found that a `Sleep` in a script thread would pass that check; the patch now also requires
+that the running native belongs to the VM that is resumed.
 
 The default binary is what sealed tasks pin by sha256, so build a variant into a separate tree and select it per
 process; do not replace the default engine unless you re-seal:
 
 ```bash
-RAILHEAD_ENGINE_SRC=$PWD/.cache/openttd-fast CXX_FLAGS="-mcpu=apple-m4 -flto=thin" \
-  EXTRA_PATCHES=engine/optional/0004-stdin-poll.patch engine/build.sh
+RAILHEAD_ENGINE_SRC=$PWD/.cache/openttd-fast \
+  EXTRA_PATCHES="$(ls engine/optional/*.patch | tr '\n' ' ')" engine/build.sh
 RAILHEAD_OPENTTD=$PWD/.cache/openttd-fast/build/openttd railhead ...
 ```
 

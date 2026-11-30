@@ -77,6 +77,16 @@ Not published yet. The latest published image and Harbor datasets are 0.1.1.
 - `engine/build.sh` takes `CXX_FLAGS` and `EXTRA_PATCHES` to build a variant engine into its own tree, and
   `engine/optional/0004-stdin-poll.patch` is one such patch (about 11% faster on an M4 Max, same checksums).
   The default build is unchanged, so sealed tasks pin the same engine binary.
+- Three more optional engine patches (`engine/optional/0005` to `0007`). `0005`: a script that calls `Sleep` is
+  suspended with the suspend flag of the Squirrel VM, not with a C++ exception; the bridge GameScript sleeps one
+  tick at a time, so the default engine unwound one exception in each game tick. `0006`: a dedicated server at
+  unlimited speed does not measure frame rates. `0007`: a dedicated server does not compute viewport positions for
+  aircraft shadows, rotors and effect vehicles. With all four optional patches one server stepped a new
+  512 x 512 game in 1.76 ms per game day (4.3 with the default engine) and a game with 148 aircraft in 4.08
+  (7.4), on an M4 Max. The game is unchanged: the same savegame, byte for byte, after 728 game days on five
+  saves, and 1558 of 1558 oracle certificates in `railhead recheck`. `docs/USAGE.md` has the procedure and the
+  limits of each patch. `tests/integration/test_engine_optional_patches.py` checks that scripts which call
+  `Sleep` do the same thing, tick by tick, as on the default engine.
 
 ### Changed
 

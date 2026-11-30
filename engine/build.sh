@@ -7,7 +7,7 @@
 # Optional, off by default (the default binary is what sealed tasks pin by sha256; any change to it needs a
 # re-seal). Build a variant into its own tree so the default engine stays untouched:
 #   RAILHEAD_ENGINE_SRC=$PWD/.cache/openttd-fast CXX_FLAGS="-mcpu=apple-m4 -flto=thin" \
-#     EXTRA_PATCHES=engine/optional/0004-stdin-poll.patch engine/build.sh
+#     EXTRA_PATCHES="$(ls engine/optional/*.patch | tr '\n' ' ')" engine/build.sh
 #   RAILHEAD_OPENTTD=$PWD/.cache/openttd-fast/build/openttd railhead ...
 #
 # Why patched: stock dedicated servers cannot fast-forward and cap GameScript->admin JSON at

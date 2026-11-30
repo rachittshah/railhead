@@ -1,0 +1,173 @@
+diff --git a/src/3rdparty/squirrel/squirrel/sqstate.h b/src/3rdparty/squirrel/squirrel/sqstate.h
+index d98b903..51df2cd 100644
+--- a/src/3rdparty/squirrel/squirrel/sqstate.h
++++ b/src/3rdparty/squirrel/squirrel/sqstate.h
+@@ -80,6 +80,9 @@ public:
+ 	SQCollectable *_gc_chain;
+ #endif
+ 	SQObjectPtr _root_vm;
++	/* Railhead: the VM whose native closure runs innermost, or nullptr. A thread is a second VM with its own
++	 * call depth; with this, Squirrel::SuspendFromNative can tell which VM the running native belongs to. */
++	SQVM *_native_call_vm = nullptr;
+ 	SQObjectPtr _table_default_delegate;
+ 	static const std::initializer_list<SQRegFunction> _table_default_delegate_funcz;
+ 	SQObjectPtr _array_default_delegate;
+diff --git a/src/3rdparty/squirrel/squirrel/sqvm.cpp b/src/3rdparty/squirrel/squirrel/sqvm.cpp
+index 8c1d3ca..fd89050 100644
+--- a/src/3rdparty/squirrel/squirrel/sqvm.cpp
++++ b/src/3rdparty/squirrel/squirrel/sqvm.cpp
+@@ -797,8 +797,13 @@ common_call:
+ 						bool suspend;
+ 						_suspended_target = ct_target;
+ 						try {
+-							_GUARD(CallNative(_nativeclosure(clo), arg3, ct_stackbase, clo,suspend));
++							/* Railhead: see _native_call_can_suspend. Calls nested in the native clear it again. */
++							_native_call_can_suspend = true;
++							bool native_ok = CallNative(_nativeclosure(clo), arg3, ct_stackbase, clo,suspend);
++							_native_call_can_suspend = false;
++							_GUARD(native_ok);
+ 						} catch (...) {
++							_native_call_can_suspend = false;
+ 							_suspended = SQTrue;
+ 							_suspended_target = ct_target;
+ 							_suspended_root = ci->_root;
+@@ -1185,12 +1190,22 @@ bool SQVM::CallNative(SQNativeClosure *nclosure,SQInteger nargs,SQInteger stackb
+ 	/* Store the call stack size, so we can restore that */
+ 	SQInteger cstksize = _callsstacksize;
+ 	SQInteger ret;
++	/* Railhead: see SQSharedState::_native_call_vm. */
++	SQVM *outer_native_call_vm = _ss(this)->_native_call_vm;
++	_ss(this)->_native_call_vm = this;
+ 	try {
+ 		SQBool can_suspend = this->_can_suspend;
+ 		this->_can_suspend = false;
+ 		ret = (nclosure->_function)(this);
+ 		this->_can_suspend = can_suspend;
++		_ss(this)->_native_call_vm = outer_native_call_vm;
++		/* Railhead: suspend through the VM's own flag; the caller saves the same state as it does for an exception. */
++		if (this->_native_suspend_requested) {
++			this->_native_suspend_requested = false;
++			ret = SQ_SUSPEND_FLAG;
++		}
+ 	} catch (...) {
++		_ss(this)->_native_call_vm = outer_native_call_vm;
+ 		_nnativecalls--;
+ 		suspend = false;
+ 
+diff --git a/src/3rdparty/squirrel/squirrel/sqvm.h b/src/3rdparty/squirrel/squirrel/sqvm.h
+index 3455467..4416273 100644
+--- a/src/3rdparty/squirrel/squirrel/sqvm.h
++++ b/src/3rdparty/squirrel/squirrel/sqvm.h
+@@ -167,6 +167,11 @@ public:
+ 	VarArgs _suspend_varargs;
+ 
+ 	SQBool _can_suspend;
++	/* Railhead: set by a native that wants the VM suspended when it returns (see Squirrel::SuspendFromNative). */
++	bool _native_suspend_requested = false;
++	/* Railhead: true only while the call instruction in Execute runs a native closure. That call site saves
++	 * the VM state when the native suspends; a native reached any other way (a metamethod, sq_call) cannot. */
++	bool _native_call_can_suspend = false;
+ 	SQInteger _ops_till_suspend;
+ 	SQInteger _ops_till_suspend_error_threshold;
+ 	std::string_view _ops_till_suspend_error_label;
+diff --git a/src/script/api/script_controller.cpp b/src/script/api/script_controller.cpp
+index 7c22aab..17e9bf4 100644
+--- a/src/script/api/script_controller.cpp
++++ b/src/script/api/script_controller.cpp
+@@ -42,6 +42,16 @@
+ 		ticks = 1;
+ 	}
+ 
++	/* Railhead: a script that sleeps one tick at a time (a lockstep bridge) threw one Script_Suspend per
++	 * game tick, and unwinding it cost more than the tick. Suspend through the VM's own flag when the
++	 * VM is being resumed; what is left behind is what the catch in ScriptInstance::GameLoop sets. */
++	ScriptInstance &instance = ScriptObject::GetActiveInstance();
++	if (instance.engine->SuspendFromNative()) {
++		instance.suspend = ticks;
++		instance.callback = nullptr;
++		return;
++	}
++
+ 	throw Script_Suspend(ticks, nullptr);
+ }
+ 
+diff --git a/src/script/squirrel.cpp b/src/script/squirrel.cpp
+index f59b490..59a9b98 100644
+--- a/src/script/squirrel.cpp
++++ b/src/script/squirrel.cpp
+@@ -354,7 +354,27 @@ bool Squirrel::Resume(int suspend)
+ 		suspend = -this->overdrawn_ops;
+ 	}
+ 
+-	this->crashed = !sq_resumecatch(this->vm, suspend);
++	bool ok;
++	{
++		struct ResumeScope {
++			bool &flag;
++			ResumeScope(bool &flag) : flag(flag) { this->flag = true; }
++			~ResumeScope() { this->flag = false; }
++		} scope(this->in_resume);
++		this->native_suspended = false;
++		this->vm->_native_suspend_requested = false;
++		ok = sq_resumecatch(this->vm, suspend);
++	}
++	if (this->native_suspended) {
++		this->native_suspended = false;
++		if (ok && this->vm->_suspended) {
++			/* Railhead: a Script_Suspend thrown from a native skipped the bookkeeping below and left the VM
++			 * unable to suspend until its next resume. Leave the same state behind. */
++			this->vm->_can_suspend = false;
++			return true;
++		}
++	}
++	this->crashed = !ok;
+ 	this->overdrawn_ops = -this->vm->_ops_till_suspend;
+ 	this->allocator->CheckLimit();
+ 	return this->vm->_suspended != 0;
+@@ -786,6 +806,18 @@ void Squirrel::CrashOccurred()
+ 	this->crashed = true;
+ }
+ 
++bool Squirrel::SuspendFromNative()
++{
++	/* Only the native that the call instruction of the resumed Execute runs directly: the VM is being
++	 * resumed, the call site can save a suspend, and no other native or Execute is in between. The
++	 * running native must also belong to this VM: a thread is another VM, and its natives throw. */
++	if (!this->in_resume || !this->vm->_native_call_can_suspend || this->vm->_nnativecalls != 2) return false;
++	if (this->vm->_sharedstate->_native_call_vm != this->vm) return false;
++	this->vm->_native_suspend_requested = true;
++	this->native_suspended = true;
++	return true;
++}
++
+ bool Squirrel::CanSuspend()
+ {
+ 	ScriptAllocatorScope alloc_scope(this);
+diff --git a/src/script/squirrel.hpp b/src/script/squirrel.hpp
+index 9f87f9f..37babcf 100644
+--- a/src/script/squirrel.hpp
++++ b/src/script/squirrel.hpp
+@@ -33,6 +33,8 @@ private:
+ 	SQPrintFunc *print_func; ///< Points to either nullptr, or a custom print handler
+ 	bool crashed;            ///< True if the squirrel script made an error.
+ 	int overdrawn_ops;       ///< The amount of operations we have overdrawn.
++	bool in_resume = false;        ///< Railhead: true while Resume() runs the VM.
++	bool native_suspended = false; ///< Railhead: the VM was suspended by SuspendFromNative() during this Resume().
+ 	std::string_view api_name; ///< Name of the API used for this squirrel.
+ 	std::unique_ptr<ScriptAllocator> allocator; ///< Allocator object used by this script.
+ 
+@@ -277,6 +279,14 @@ public:
+ 	 */
+ 	bool CanSuspend();
+ 
++	/**
++	 * Railhead: suspend the VM when the running native returns, without throwing Script_Suspend.
++	 * Only possible while Resume() runs the VM and the native was called straight from script code;
++	 * the VM and this object are then left exactly as the exception leaves them.
++	 * @return true when the suspend is arranged, false when the caller has to throw.
++	 */
++	bool SuspendFromNative();
++
+ 	/**
+ 	 * How many operations can we execute till suspension?
+ 	 */
