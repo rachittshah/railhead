@@ -1,0 +1,23 @@
+diff --git a/src/framerate_gui.cpp b/src/framerate_gui.cpp
+index c1de3c5..01ae5ea 100644
+--- a/src/framerate_gui.cpp
++++ b/src/framerate_gui.cpp
+@@ -27,6 +27,7 @@
+ #include "timer/timer.h"
+ #include "timer/timer_window.h"
+ #include "zoom_func.h"
++#include "network/network.h"
+ 
+ #include "widgets/framerate_widget.h"
+ 
+@@ -235,6 +236,10 @@ namespace {
+  */
+ static TimingMeasurement GetPerformanceTimer()
+ {
++	/* Railhead: every vehicle tick takes two of these readings for the frame rate window. An unlimited-speed
++	 * dedicated server has no such window, and the readings are no part of the game state: skip the clock. */
++	if (_network_dedicated && _game_speed == 0) return 0;
++
+ 	using namespace std::chrono;
+ 	return (TimingMeasurement)time_point_cast<microseconds>(high_resolution_clock::now()).time_since_epoch().count();
+ }
