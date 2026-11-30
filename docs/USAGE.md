@@ -65,12 +65,36 @@ The flags alone gave 3.7% (4.94 against 5.13).
 The game itself is unchanged: the variant gave the same `checksum` as the default engine after 728 game days
 on five saves of 0 to 264 vehicles.
 
+`0005-script-sleep-without-exception.patch` changes how a script is suspended when it calls `Sleep`.
+The default engine throws a C++ exception for each `Sleep` and catches it in the script's game loop.
+The bridge GameScript sleeps one tick at a time, so the default engine unwound one exception in each game tick,
+and that took more time than the rest of the tick.
+With the patch, `Sleep` suspends the script with the suspend flag of the Squirrel VM while the VM is resumed.
+The first `Sleep` of a script, and a `Sleep` from a nested call, still use the exception.
+The VM and the script instance are left in the same state as the exception leaves them.
+
+Measured on an M4 Max with the default compiler flags, one server, 365 game days, five alternating runs for each
+pair, both engines with `0004`:
+
+| State | Without `0005` | With `0005` |
+| --- | --- | --- |
+| Start of `arena-train-0201` (512 x 512 tiles, no vehicles) | 3.80 ms per game day | 1.76 ms per game day |
+| The same map with 148 aircraft | 6.99 ms per game day | 4.78 ms per game day |
+
+The checks for `0005`, all with the patched engine:
+
+- After 728 game days on five saves of 0 to 264 vehicles, it wrote the same uncompressed savegame as the default
+  engine, byte for byte, and gave the same `checksum`. A different reseed gave a different savegame.
+- `railhead recheck tasks --shard 0/12`: 130 of 130 oracle logs matched their certificates.
+- The unit and integration tests passed.
+
 The default binary is what sealed tasks pin by sha256, so build a variant into a separate tree and select it per
 process; do not replace the default engine unless you re-seal:
 
 ```bash
-RAILHEAD_ENGINE_SRC=$PWD/.cache/openttd-fast CXX_FLAGS="-mcpu=apple-m4 -flto=thin" \
-  EXTRA_PATCHES=engine/optional/0004-stdin-poll.patch engine/build.sh
+RAILHEAD_ENGINE_SRC=$PWD/.cache/openttd-fast \
+  EXTRA_PATCHES="engine/optional/0004-stdin-poll.patch engine/optional/0005-script-sleep-without-exception.patch" \
+  engine/build.sh
 RAILHEAD_OPENTTD=$PWD/.cache/openttd-fast/build/openttd railhead ...
 ```
 

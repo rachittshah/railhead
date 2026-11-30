@@ -77,6 +77,12 @@ Not published yet. The latest published image and Harbor datasets are 0.1.1.
 - `engine/build.sh` takes `CXX_FLAGS` and `EXTRA_PATCHES` to build a variant engine into its own tree, and
   `engine/optional/0004-stdin-poll.patch` is one such patch (about 11% faster on an M4 Max, same checksums).
   The default build is unchanged, so sealed tasks pin the same engine binary.
+- `engine/optional/0005-script-sleep-without-exception.patch`: a script that calls `Sleep` is suspended with the
+  suspend flag of the Squirrel VM, not with a C++ exception. The bridge GameScript sleeps one tick at a time, so the
+  default engine unwound one exception in each game tick. With `0004` and `0005`, one server stepped a new
+  512 x 512 game in 1.76 ms per game day (3.80 with `0004` only), and a game with 148 aircraft in 4.78 (6.99),
+  on an M4 Max. The game is unchanged: the same savegame, byte for byte, after 728 game days on five saves, and
+  130 of 130 oracle certificates in a shard of `railhead recheck`. `docs/USAGE.md` has the procedure.
 
 ### Changed
 
