@@ -1,0 +1,15 @@
+diff --git a/src/vehicle.cpp b/src/vehicle.cpp
+index 91588a6..fbd962a 100644
+--- a/src/vehicle.cpp
++++ b/src/vehicle.cpp
+@@ -1745,6 +1745,10 @@ void Vehicle::UpdateViewport(bool dirty)
+ void Vehicle::UpdatePositionAndViewport()
+ {
+ 	if (this->type != VEH_EFFECT) this->UpdatePosition();
++	/* Railhead: a dedicated server has no screen. SpecializedVehicle::UpdateViewport already returns early
++	 * there; aircraft shadows, rotors and effect vehicles come through here and still computed sprite
++	 * bounds and viewport hashes on every move. Those are not part of the game state. */
++	if (_network_dedicated) return;
+ 	this->UpdateViewport(true);
+ }
+ 
