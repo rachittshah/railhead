@@ -45,12 +45,15 @@ class Bridge:
     def wait_ready(self, timeout: float = 30.0) -> dict:
         """Poll ``hello`` until the GS answers (messages sent before the GS VM starts are dropped)."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        retry_timeout = 0.05
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                self.hello = self.call("hello", timeout=min(1.0, max(0.05, deadline - time.monotonic())))
+                self.hello = self.call("hello", timeout=min(retry_timeout, remaining))
                 return self.hello
             except TimeoutError:
-                continue
+                # Retry dropped startup messages promptly, but eventually allow the
+                # original one-second reply budget on a busy engine.
+                retry_timeout = min(retry_timeout * 2, 1.0)
         raise TimeoutError("RailheadBridge GameScript did not answer hello")
 
     def call(self, method: str, timeout: float = 30.0, **args: Any) -> Any:
